@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
+
 
 class AuditStore:
     def __init__(self, path: str | Path = "lyria_audit.sqlite3"):
@@ -35,3 +37,14 @@ class AuditStore:
         with closing(sqlite3.connect(self.path)) as conn:
             rows = conn.execute("SELECT created_at, event_type, correlation_id, payload FROM audit_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [{"created_at": row[0], "event_type": row[1], "correlation_id": row[2], "payload": json.loads(row[3])} for row in rows]
+
+    def analysis_feature_history(self, limit: int = 1000) -> pd.DataFrame:
+        """Extract recorded feature snapshots for scheduled drift analysis."""
+        rows = []
+        for event in reversed(self.recent(limit)):
+            if event["event_type"] != "analysis_completed":
+                continue
+            features = event["payload"].get("features")
+            if isinstance(features, dict):
+                rows.append(features | {"recorded_at": event["created_at"]})
+        return pd.DataFrame(rows)

@@ -10,6 +10,7 @@ import pytz
 from lyria_bot.core.trade_manager import TradeManager
 from lyria_bot.core.feedback_analyzer import FeedbackAnalyzer
 from lyria_bot.core.model_trainer import ModelTrainer
+from lyria_bot.core.audit_store import AuditStore
 from lyria_bot.telegram_bot import TelegramBot
 
 # Setup basic logging
@@ -42,6 +43,14 @@ def feedback_job():
 
         trainer = ModelTrainer()
         trainer.simulate_fine_tuning()
+        features = AuditStore().analysis_feature_history()
+        numeric_features = [column for column in features.columns if column not in {"recorded_at", "regime"}]
+        if len(features) >= 40:
+            midpoint = len(features) // 2
+            drift_state = trainer.assess_feature_drift(features.iloc[:midpoint], features.iloc[midpoint:], numeric_features)
+            logging.info("Feature drift assessment: retrain_required=%s", drift_state["retrain_required"])
+        else:
+            logging.info("Not enough audited feature snapshots for drift assessment.")
     except Exception as e:
         logging.error(f"An error occurred in the feedback job: {e}", exc_info=True)
 

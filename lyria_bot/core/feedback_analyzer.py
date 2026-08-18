@@ -2,6 +2,8 @@
 import pandas as pd
 import logging
 
+from lyria_bot.ai.ensemble import beta_interval
+
 
 class FeedbackAnalyzer:
     def __init__(self, log_file_path='trade_log.csv'):
@@ -57,6 +59,7 @@ class FeedbackAnalyzer:
         average_loss = total_loss / num_losses if num_losses > 0 else 0
 
         expectancy = (win_rate / 100 * average_win) - ((1 - win_rate / 100) * average_loss)
+        interval_low, interval_high = beta_interval(num_wins, num_losses)
 
         metrics = {
             'total_trades': total_trades,
@@ -68,7 +71,8 @@ class FeedbackAnalyzer:
             'profit_factor': f"{profit_factor:.2f}",
             'average_win': f"{average_win:.2f}",
             'average_loss': f"{average_loss:.2f}",
-            'expectancy_per_trade': f"{expectancy:.2f}"
+            'expectancy_per_trade': f"{expectancy:.2f}",
+            'win_probability_95pct_interval': f"{interval_low:.1%}–{interval_high:.1%}"
         }
 
         logging.info(f"Performance Analysis: {' '.join(f'{key}: {value}' for key, value in metrics.items())}")

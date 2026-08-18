@@ -7,6 +7,10 @@ from lyria_bot.ai.providers import AIClient, AIMessage, ProviderSettings
 from lyria_bot.core.market_features import enrich_features, validate_ohlc
 from lyria_bot.core.risk_engine import InstrumentSpec, RiskEngine
 from lyria_bot.core.safety import RiskLimits, TradeGuard
+from lyria_bot.core.regime import population_stability_index
+from lyria_bot.core.execution import estimate_fill
+from lyria_bot.data.ingestion import NewsItem, OrderBookLevel, OrderBookSnapshot
+from lyria_bot.ai.ensemble import ModelSignal, combine
 
 
 def candles(rows=70):
@@ -50,3 +54,25 @@ def test_openai_compatible_client_supports_vision_and_json():
     assert response.text == '{"verdict":"BUY"}'
     assert captured["json"]["response_format"] == {"type": "json_object"}
     assert captured["json"]["messages"][0]["content"][1]["type"] == "image_url"
+
+
+def test_feed_normalizers_and_execution_costs():
+    now = pd.Timestamp.now(tz="UTC").to_pydatetime()
+    news = NewsItem("n1", now, "headline", .8)
+    assert news.decayed_score(now=now) == pytest.approx(.8)
+    book = OrderBookSnapshot("EURUSD", (OrderBookLevel(1.1, 8),), (OrderBookLevel(1.1001, 2),), now)
+    assert book.imbalance == pytest.approx(.6)
+    fill = estimate_fill(side="BUY", mid_price=1.1, spread_points=2, point=.00001)
+    assert fill.accepted and fill.fill_price > 1.1
+
+
+def test_feature_drift_detects_distribution_shift():
+    reference = pd.Series([.1] * 100 + [.2] * 100)
+    shifted = pd.Series([.8] * 100 + [.9] * 100)
+    assert population_stability_index(reference, shifted) > .25
+
+
+def test_ensemble_refuses_low_agreement_direction():
+    decision = combine([ModelSignal("technical", "BUY", .9), ModelSignal("news", "SELL", .9)])
+    assert decision.verdict == "HOLD"
+    assert decision.uncertainty > 0

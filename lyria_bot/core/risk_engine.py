@@ -1,6 +1,5 @@
 ### FILE: lyria_bot/core/risk_engine.py ###
 import logging
-import math
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 
@@ -29,7 +28,7 @@ class RiskEngine:
         self.risk_percent = risk_percent
         self.rr_ratio = rr_ratio
 
-    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float, instrument: InstrumentSpec | None = None):
+    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float, instrument: InstrumentSpec | None = None, risk_multiplier: float = 1.0):
         """Calculates the appropriate position size (lot size) for a trade.
 
         Args:
@@ -40,14 +39,14 @@ class RiskEngine:
         Returns:
             float: The calculated lot size, or 0.0 if calculation fails.
         """
-        if entry_price <= 0 or sl_price <= 0 or self.balance <= 0 or self.risk_percent <= 0:
+        if entry_price <= 0 or sl_price <= 0 or self.balance <= 0 or self.risk_percent <= 0 or risk_multiplier <= 0:
             logging.warning("Cannot calculate position size: Invalid entry or SL price.")
             return 0.0
 
         trade_type = "BUY" if entry_price < sl_price else "SELL"
 
         # Determine if it's a buy or sell to correctly calculate SL pips
-        risk_amount = self.balance * (self.risk_percent / 100)
+        risk_amount = self.balance * (self.risk_percent / 100) * min(1.0, risk_multiplier)
 
         # Prefer broker-provided tick economics. It works for FX, metals,
         # indices, and CFDs and avoids the old fixed $10/pip assumption.
@@ -66,14 +65,14 @@ class RiskEngine:
             return rounded_float if rounded_float >= instrument.volume_min else 0.0
 
         # Legacy fallback for callers without broker metadata.
-        sl_pips = abs(entry_price - sl_price)
+        sl_pips = abs(Decimal(str(entry_price)) - Decimal(str(sl_price)))
 
         # This is a simplification. A robust calculation needs the tick size and tick value
         # for the specific symbol, which can be fetched from MT5.
         # For many pairs, 1 pip = 0.0001. For JPY pairs, 1 pip = 0.01.
-        point_value = 0.0001
+        point_value = Decimal("0.0001")
         if "JPY" in symbol.upper():
-            point_value = 0.01
+            point_value = Decimal("0.01")
 
         # Calculate how many pips are in our SL distance
         sl_distance_pips = sl_pips / point_value
@@ -81,20 +80,22 @@ class RiskEngine:
         # A more robust solution would query MT5 for symbol size and conversion rates.
         # This assumes a standard account where 1 lot = 100,000 units and the
         # quote currency is USD.
-        value_per_pip_per_lot = 10.0
+        value_per_pip_per_lot = Decimal("10.0")
 
         if sl_distance_pips == 0:
             logging.warning("Stop loss distance is zero. Cannot calculate position size.")
             return 0.0
 
         # Calculate lot size
-        lot_size = risk_amount / (sl_distance_pips * value_per_pip_per_lot)
+        lot_size = Decimal(str(risk_amount)) / (sl_distance_pips * value_per_pip_per_lot)
 
         # MT5 requires a specific lot increments (e.g., 0.01), we round down to be safe.
         # This assumes a minimum lot of 0.01. This should be queried from the symbol info.
         min_lot = 0.01
         lot_step = 0.01
-        lot_size = math.floor(lot_size / lot_step) * lot_step
+        step = Decimal(str(lot_step))
+        lot_size = (lot_size / step).to_integral_value(rounding=ROUND_DOWN) * step
+        lot_size = float(lot_size)
         if lot_size < min_lot:
             return 0.0
 

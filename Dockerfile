@@ -22,4 +22,4 @@ COPY . .
 # ENV OPENROUTER_API_KEY=...
 
 # Command to run the application
-CMD ["python", "scheduler.py"]
+CMD ["python", "-m", "lyria_bot.scheduler"]

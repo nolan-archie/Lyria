@@ -87,6 +87,36 @@ concrete capabilities to the original prototype:
 - Regression tests for features, provider payloads, risk sizing, and
   guardrails.
 
+## Institutional-data and execution layer
+
+The second v2 layer introduces the contracts needed to connect licensed,
+real-time feeds without entangling trading logic with a particular vendor:
+
+- L2/L3-style order-book snapshots with spread and imbalance calculations.
+- Dated news items with exponential sentiment decay, instead of random mock
+  sentiment determining a decision.
+- Cross-asset price contract for bonds, volatility products, sectors, or other
+  leading indicators.
+- Explainable online regime classification (trend, volatility, and return
+  autocorrelation) and Population Stability Index feature-drift reports.
+- Fractional Kelly, volatility-target sizing, correlation-aware historical VaR
+  and expected-shortfall portfolio estimates.
+- Model-agnostic weighted ensembles that explicitly abstain on disagreement,
+  plus beta-binomial confidence intervals for strategy win-rate uncertainty.
+- Spread, slippage, participation-impact, latency tracking, and delayed-entry
+  settings in walk-forward simulations.
+- Concurrent shadow mode, which records hypothetical decisions while
+  `shadow_only` blocks all live order submission.
+
+Data adapters do not include unlicensed scraping or fake institutional feeds.
+Connect a licensed provider by implementing `MarketDataSource` in
+`lyria_bot/data/ingestion.py`; this preserves testability and data provenance.
+
+Each audit event now includes the regime and its confidence, AI provider/model,
+and prompt version. This makes a decision reproducible after strategy or prompt
+changes. On Linux, MT5 is intentionally an optional dependency so CI can run in
+mock mode; deploy the MT5 bridge on a Windows host.
+
 “Every AI” is not a literal or stable target—new APIs appear constantly. The
 `compatible` adapter is the durable solution: point it at any provider that
 implements the OpenAI chat-completions format, without changing application

@@ -29,6 +29,12 @@ def test_calculate_position_size_buy(mock_account_info):
     assert lot_size == pytest.approx(1.0)
 
 
+def test_legacy_position_size_does_not_under_round_exact_lot(mock_account_info):
+    """Regression: binary float flooring previously turned 1.00 into 0.99."""
+    engine = RiskEngine(mock_account_info, risk_percent=1.0, rr_ratio=3.0)
+    assert engine.calculate_position_size("EURUSD", 1.1000, 1.0990) == pytest.approx(1.0)
+
+
 def test_calculate_position_size_sell_jpy(mock_account_info):
     """Tests position size calculation for a SELL trade on a JPY pair."""
     engine = RiskEngine(mock_account_info, risk_percent=1.0, rr_ratio=2.0)

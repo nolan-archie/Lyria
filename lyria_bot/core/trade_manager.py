@@ -13,6 +13,7 @@ try:
     MT5_AVAILABLE = True
 except ImportError:
     logging.warning("MetaTrader5 library not found. Running in mock mode.")
+    mt5 = None
     MT5_AVAILABLE = False
 
 from dotenv import load_dotenv
@@ -21,6 +22,9 @@ from lyria_bot.core.risk_engine import RiskEngine
 from lyria_bot.core.trade_logger import TradeLogger
 from lyria_bot.core.audit_store import AuditStore
 from lyria_bot.core.safety import RiskLimits, TradeGuard
+from lyria_bot.core.shadow import ShadowDecision, ShadowLedger
+from lyria_bot.core.regime import classify_regime, risk_multiplier
+from lyria_bot.core.heartbeat import Heartbeat
 from lyria_bot.ai import orchestrator as ai_orchestrator
 
 load_dotenv()
@@ -61,9 +65,17 @@ class TradeManager:
             max_spread_points=self.config.getfloat('risk', 'max_spread_points', fallback=30.0),
             min_confidence=self.config.getfloat('risk', 'min_confidence', fallback=0.65),
             cooldown_minutes=self.config.getint('risk', 'cooldown_minutes', fallback=15),
+            max_consecutive_losses=self.config.getint('risk', 'max_consecutive_losses', fallback=4),
+            max_portfolio_var=self.config.getfloat('risk', 'max_portfolio_var', fallback=.02),
+            external_kill_file=self.config.get('watchdog', 'kill_file', fallback='lyria_kill_switch.json'),
             kill_switch=self.config.getboolean('risk', 'kill_switch', fallback=False),
         )
         self.trade_guard = TradeGuard(limits)
+        self.shadow_mode = self.config.getboolean('execution', 'shadow_mode', fallback=False)
+        self.shadow_only = self.config.getboolean('execution', 'shadow_only', fallback=False)
+        self.shadow_ledger = ShadowLedger(self.config.get('execution', 'shadow_ledger_path', fallback='shadow_decisions.jsonl'))
+        self._latest_regimes = {}
+        self.heartbeat = Heartbeat(self.config.get('watchdog', 'heartbeat_file', fallback='lyria_heartbeat.json'))
 
     def connect(self):
         """Establishes connection to the MetaTrader 5 terminal."""
@@ -128,6 +140,7 @@ class TradeManager:
         """Executes a single trading cycle: fetch data, analyze, and
         potentially trade.
         """
+        self.heartbeat.beat("trade_cycle_started")
         for symbol in self.symbols:
             logging.info(f"--- Analyzing {symbol} ---")
             ohlc_df = self.fetch_ohlc_data(symbol)
@@ -143,17 +156,29 @@ class TradeManager:
 
             # 1. Fetch Data
             # 2. AI Analysis
-            verdict, reasoning = ai_orchestrator.get_ai_analysis(ohlc_df, symbol)
-            self.audit_store.record('analysis_completed', {'symbol': symbol, 'verdict': verdict, 'reasoning': reasoning})
+            regime = classify_regime(ohlc_df)
+            self._latest_regimes[symbol] = regime.name
+            analysis = ai_orchestrator.analyze(ohlc_df, symbol)
+            verdict, reasoning = analysis.verdict, analysis.reasoning
+            self.audit_store.record('analysis_completed', {
+                'symbol': symbol, 'verdict': verdict, 'confidence': analysis.confidence,
+                'reasoning': reasoning, 'model_provider': analysis.provider,
+                'model_id': analysis.model, 'prompt_version': analysis.prompt_version,
+                'regime': regime.name, 'regime_confidence': regime.confidence,
+                'features': analysis.evidence.get('features', {}),
+            })
+            if self.shadow_mode:
+                self.shadow_ledger.record(ShadowDecision(symbol, verdict, 0.70, float(ohlc_df['close'].iloc[-1])))
             logging.info(f"AI Verdict for {symbol}: {verdict}. Reason: {reasoning}")
 
             # 3. Execute Trade if signal is clear
-            if verdict in ["BUY", "SELL"]:
+            if verdict in ["BUY", "SELL"] and not self.shadow_only:
                 self.execute_trade(symbol, verdict, reasoning)
 
             # 4. Manage existing positions (e.g., trailing stops)
             self.manage_open_positions()
 
+        self.heartbeat.beat("trade_cycle_finished")
         logging.info("--- Trade cycle finished ---")
 
     def execute_trade(self, symbol, verdict, reasoning):
@@ -199,7 +224,8 @@ class TradeManager:
         risk_engine = RiskEngine(account_info, self.risk_percent, self.rr_ratio)
 
         # Calculate Lot Size and TP
-        lot_size = risk_engine.calculate_position_size(symbol, price, sl_price)
+        lot_size = risk_engine.calculate_position_size(symbol, price, sl_price,
+                                                       risk_multiplier=risk_multiplier(self._latest_regimes.get(symbol, 'unknown')))
         tp_price = risk_engine.calculate_tp_price(price, sl_price)
 
         if lot_size <= 0:

@@ -1,6 +1,8 @@
 ### FILE: lyria_bot/requirements.txt ###
 # Core Trading & Scheduling
-MetaTrader5
+# The MT5 Python binding is Windows-only. Linux CI/test runs use the built-in
+# optional import/mock mode; install this requirement on a Windows execution host.
+MetaTrader5; sys_platform == "win32"
 pandas
 numpy
 apscheduler

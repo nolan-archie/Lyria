@@ -1,6 +1,7 @@
 ### FILE: lyria_bot/tests/test_trade_manager.py ###
 import pytest
 from unittest.mock import patch, MagicMock
+from types import SimpleNamespace
 
 from lyria_bot.core.trade_manager import TradeManager
 
@@ -14,22 +15,12 @@ mt5_mock.ORDER_TYPE_SELL = 1
 mt5_mock.TRADE_RETCODE_DONE = 10009
 mt5_mock.TIMEFRAME_H1 = 16408
 
-modules_to_patch = {
-    'MetaTrader5': mt5_mock,
-    'core.trade_manager.mt5': mt5_mock,
-    'core.trade_manager.MT5_AVAILABLE': True,  # Force it to think MT5 is available
-}
-
-
 @pytest.fixture(autouse=True)
-def patch_mt5_library(request):
-    """Starts and stops all patchers for the test session."""
-    patchers = {name: patch(name, mock) for name, mock in modules_to_patch.items()}
-    for p in patchers.values():
-        p.start()
-    yield
-    for p in patchers.values():
-        p.stop()
+def patch_mt5_library(monkeypatch):
+    """Patch the already imported adapter, rather than patching a fake module path."""
+    import lyria_bot.core.trade_manager as trade_manager_module
+    monkeypatch.setattr(trade_manager_module, "mt5", mt5_mock)
+    monkeypatch.setattr(trade_manager_module, "MT5_AVAILABLE", True)
 
 
 @pytest.fixture
@@ -80,15 +71,17 @@ def test_connection_failure(trade_manager_instance):
     assert tm.is_connected is False
 
 
-@patch('lyria_bot.core.trade_manager.ai_orchestrator.get_ai_analysis')
-def test_run_trade_cycle_buy_signal(mock_get_ai_analysis, trade_manager_instance):
+@patch('lyria_bot.core.trade_manager.classify_regime')
+@patch('lyria_bot.core.trade_manager.ai_orchestrator.analyze')
+def test_run_trade_cycle_buy_signal(mock_analyze, mock_regime, trade_manager_instance):
     """Tests the trade cycle when a BUY signal is received."""
     tm = trade_manager_instance
     tm.is_connected = True
 
     # Arrange
     # Mock AI to return a BUY signal
-    mock_get_ai_analysis.return_value = ("BUY", "Strong bullish structure")
+    mock_analyze.return_value = SimpleNamespace(verdict="BUY", reasoning="Strong bullish structure", confidence=.9, provider="test", model="test", prompt_version="test")
+    mock_regime.return_value = SimpleNamespace(name="trending", confidence=.9)
 
     # Mock MT5 data fetching
     mock_ohlc_data = MagicMock()
@@ -104,22 +97,24 @@ def test_run_trade_cycle_buy_signal(mock_get_ai_analysis, trade_manager_instance
 
     # Assert
     # Check that analysis was called for each symbol in config
-    assert len(mock_get_ai_analysis.call_args_list) == len(tm.symbols)
-    for call in mock_get_ai_analysis.call_args_list:
+    assert len(mock_analyze.call_args_list) == len(tm.symbols)
+    for call in mock_analyze.call_args_list:
         assert call[0][1] in tm.symbols
 
     # Check that execute_trade was called with a 'BUY' verdict
     tm.execute_trade.assert_any_call('EURUSD', 'BUY', 'Strong bullish structure')
 
 
-@patch('lyria_bot.core.trade_manager.ai_orchestrator.get_ai_analysis')
-def test_run_trade_cycle_hold_signal(mock_get_ai_analysis, trade_manager_instance):
+@patch('lyria_bot.core.trade_manager.classify_regime')
+@patch('lyria_bot.core.trade_manager.ai_orchestrator.analyze')
+def test_run_trade_cycle_hold_signal(mock_analyze, mock_regime, trade_manager_instance):
     """Tests the trade cycle when a HOLD signal is received."""
     tm = trade_manager_instance
     tm.is_connected = True
 
     # Mock AI to return a HOLD signal
-    mock_get_ai_analysis.return_value = ("HOLD", "Market is consolidating")
+    mock_analyze.return_value = SimpleNamespace(verdict="HOLD", reasoning="Market is consolidating", confidence=.5, provider=None, model=None, prompt_version="test")
+    mock_regime.return_value = SimpleNamespace(name="unknown", confidence=.5)
 
     mock_ohlc_data = MagicMock()
     mock_ohlc_data.empty = False
@@ -130,7 +125,7 @@ def test_run_trade_cycle_hold_signal(mock_get_ai_analysis, trade_manager_instanc
     tm.run_trade_cycle()
 
     # Assert analysis was still called
-    assert len(mock_get_ai_analysis.call_args_list) == len(tm.symbols)
+    assert len(mock_analyze.call_args_list) == len(tm.symbols)
 
     # Assert execute_trade should NOT be called
     tm.execute_trade.assert_not_called()

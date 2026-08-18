@@ -1,6 +1,10 @@
 ### FILE: lyria_bot/core/model_trainer.py ###
 import numpy as np
 import logging
+import json
+from pathlib import Path
+
+from lyria_bot.core.regime import stability_report
 
 
 class ModelTrainer:
@@ -64,6 +68,28 @@ class ModelTrainer:
             #   config in confidence scores for future verdicts.
 
         logging.info("--- Simulating Model Fine-Tuning Complete ---")
+
+    def assess_feature_drift(self, reference_data, current_data, features, threshold=.25):
+        """Persist a retraining request when live feature distributions drift.
+
+        This does not retrain autonomously: a human-reviewed pipeline must
+        validate new weights before deployment. Features over the PSI threshold
+        are marked inactive for the next training run.
+        """
+        report = stability_report(reference_data, current_data, features, threshold)
+        unstable = [name for name, result in report.items() if not result["stable"]]
+        state = {"retrain_required": bool(unstable), "unstable_features": unstable, "report": report}
+        path = Path(self.model_config_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = json.loads(path.read_text()) if path.exists() else {}
+        except json.JSONDecodeError:
+            existing = {}
+        existing.update({"drift_state": state, "active_features": [item for item in features if item not in unstable]})
+        path.write_text(json.dumps(existing, indent=2, sort_keys=True))
+        if unstable:
+            logging.warning("Feature drift requires retraining review: %s", ", ".join(unstable))
+        return state
 
 
 # Example usage:

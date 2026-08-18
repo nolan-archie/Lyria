@@ -13,9 +13,12 @@ from lyria_bot.ai.models import tech_reasoning as tech_analysis
 from lyria_bot.ai.models import verdict as verdict_generator
 from lyria_bot.ai.providers import AIClient, AIMessage, AIProviderError, parse_json_object
 from lyria_bot.core.market_features import feature_snapshot, validate_ohlc
+from lyria_bot.core.regime import classify_regime
+from lyria_bot.ai.ensemble import ModelSignal, combine, reweight_for_regime
 
 
 VALID_VERDICTS = frozenset({"BUY", "SELL", "HOLD"})
+PROMPT_VERSION = "trade-review-v1"
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,8 @@ class AnalysisResult:
     reasoning: str
     evidence: dict[str, Any]
     provider: str | None = None
+    model: str | None = None
+    prompt_version: str = PROMPT_VERSION
 
 
 def call_openrouter_api(prompt: str, model_index: int = 0, retries: int = 3, backoff_factor: float = 2) -> str:
@@ -46,6 +51,11 @@ def _rule_confidence(verdict: str, evidence: dict[str, Any]) -> float:
     return round(base if verdict != "HOLD" else min(base, 0.55), 2)
 
 
+def _directional_signal(model_id: str, score: float, weight: float = 1.0) -> ModelSignal:
+    verdict = "BUY" if score > 0 else "SELL" if score < 0 else "HOLD"
+    return ModelSignal(model_id, verdict, round(min(.95, .5 + abs(score) * .15), 2), weight)
+
+
 def analyze(ohlc_df: pd.DataFrame, symbol: str, *, chart_urls: tuple[str, ...] = (), client: AIClient | None = None) -> AnalysisResult:
     """Return a validated decision. LLMs may refine, never bypass, safeguards."""
     clean = validate_ohlc(ohlc_df)
@@ -57,7 +67,20 @@ def analyze(ohlc_df: pd.DataFrame, symbol: str, *, chart_urls: tuple[str, ...] =
         "news": news_sentiment_analysis.get_news_sentiment(symbol),
     }
     rule_verdict, rule_reasoning = verdict_generator.generate_verdict(evidence["market_structure"], evidence["technical"], evidence["news"])
-    confidence = _rule_confidence(rule_verdict, evidence)
+    regime = classify_regime(clean)
+    technical_score = evidence["technical"].get("trend", {}).get("strength", 0)
+    structure_score = sum(item["type"] == "bullish" for item in evidence["market_structure"].get("fair_value_gaps", [])) - sum(item["type"] == "bearish" for item in evidence["market_structure"].get("fair_value_gaps", []))
+    structure_score += sum(item["type"] == "bullish" for item in evidence["market_structure"].get("order_blocks", [])) - sum(item["type"] == "bearish" for item in evidence["market_structure"].get("order_blocks", []))
+    ensemble = combine(reweight_for_regime([
+        _directional_signal("technical", technical_score),
+        _directional_signal("market_structure", structure_score),
+        _directional_signal("news", evidence["news"].get("final_score", 0)),
+    ], regime.name))
+    evidence["regime"] = {"name": regime.name, "confidence": regime.confidence}
+    evidence["ensemble"] = {"verdict": ensemble.verdict, "confidence": ensemble.confidence, "uncertainty": ensemble.uncertainty, "agreement": ensemble.agreement}
+    # Independent deterministic systems must agree before an LLM review.
+    rule_verdict = rule_verdict if rule_verdict == ensemble.verdict else "HOLD"
+    confidence = min(_rule_confidence(rule_verdict, evidence), ensemble.confidence)
     reasoning = "; ".join(rule_reasoning) or "No high-quality deterministic confluence."
     if rule_verdict == "HOLD":
         return AnalysisResult("HOLD", confidence, reasoning, evidence)
@@ -78,7 +101,7 @@ def analyze(ohlc_df: pd.DataFrame, symbol: str, *, chart_urls: tuple[str, ...] =
         # A model may veto an entry, but cannot flip direction without a human-reviewed strategy.
         final_verdict = rule_verdict if verdict == rule_verdict else "HOLD"
         final_confidence = min(confidence, model_confidence) if final_verdict != "HOLD" else min(confidence, 0.55)
-        return AnalysisResult(final_verdict, round(final_confidence, 2), str(output.get("reasoning", reasoning))[:1000], evidence, response.provider)
+        return AnalysisResult(final_verdict, round(final_confidence, 2), str(output.get("reasoning", reasoning))[:1000], evidence, response.provider, response.model)
     except (AIProviderError, ValueError, TypeError) as exc:
         logging.info("Using deterministic analysis for %s: %s", symbol, exc)
         return AnalysisResult(rule_verdict, confidence, reasoning, evidence)

@@ -1,8 +1,10 @@
 ### FILE: lyria_bot/ai/models/news_sentiment.py ###
 import random
 
+from lyria_bot.data.ingestion import NewsItem, aggregate_news
 
-def get_news_sentiment(symbol: str) -> dict:
+
+def get_news_sentiment(symbol: str, news_items: list[NewsItem] | None = None, half_life_hours: float = 6.0) -> dict:
     """Simulates fetching and analyzing news sentiment for a given currency pair.
     In a real application, this would call a real news API.
 
@@ -14,7 +16,16 @@ def get_news_sentiment(symbol: str) -> dict:
     """
     base_currency, quote_currency = symbol[:3], symbol[3:]
 
-    # Simulate economic calendar data
+    # Production callers supply timestamped feed items. Their contribution
+    # decays continuously so a stale headline cannot dominate a fresh signal.
+    if news_items is not None:
+        final_score = aggregate_news(news_items, half_life_hours)
+        label = "Positive" if final_score > .1 else "Negative" if final_score < -.1 else "Neutral"
+        headline = news_items[0].headline if news_items else "No relevant fresh news."
+        return {"sentiment_label": label, "final_score": round(final_score, 4), "headline": headline, "key_headline": headline,
+                "source_count": len(news_items), "half_life_hours": half_life_hours}
+
+    # Compatibility fallback for installations without a licensed news feed.
     mock_events = {
         "USD": [
             {"event": "Non-Farm Payroll", "impact": "high", "sentiment": "positive"},

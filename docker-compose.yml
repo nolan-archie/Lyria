@@ -9,7 +9,7 @@ services:
       - .env
     volumes:
       - ./:/app
-    command: python scheduler.py
+    command: python -m lyria_bot.scheduler
     restart: unless-stopped
     # Note: This setup assumes the MetaTrader 5 terminal is running on the
     # host machine or a location accessible by the container's network.
@@ -18,3 +18,10 @@ services:
     # localhost.
     # Use 'host.docker.internal' as the server address in your MT5
     # connection if the terminal is on the Docker host.
+  lyriabot_watchdog:
+    build: .
+    container_name: lyriabot_watchdog
+    volumes:
+      - ./:/app
+    command: python -m lyria_bot.watchdog --timeout-seconds 1200
+    restart: unless-stopped

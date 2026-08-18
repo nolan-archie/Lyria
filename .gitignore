@@ -9,5 +9,9 @@ venv/
 *.csv
 audio_alerts/
 *.log
+*.sqlite3
+*.jsonl
+lyria_heartbeat.json
+lyria_kill_switch.json
 .idea/
 .vscode/
