@@ -1,4 +1,4 @@
-# LyriaBot — AI-Powered Forex Trading System
+# LyriaBot — AI-Assisted Forex Trading System
 
 > Status: v2 foundation. Designed for demo/paper trading first; live execution
 > remains opt-in and must be independently validated with your broker.
