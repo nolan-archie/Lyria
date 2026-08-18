@@ -1,0 +1,25 @@
+### FILE: lyria_bot/requirements.txt ###
+# Core Trading & Scheduling
+MetaTrader5
+pandas
+numpy
+apscheduler
+python-dotenv
+configparser
+
+# AI & Web
+requests
+
+# GUI
+PyQt5
+
+# Telegram Bot
+python-telegram-bot
+
+# Voice Alerts
+TTS
+
+# Development & Testing
+flake8
+pytest
+pytest-mock

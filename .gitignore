@@ -1,0 +1,13 @@
+### FILE: lyria_bot/.gitignore ###
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+venv/
+.venv/
+.env
+*.csv
+audio_alerts/
+*.log
+.idea/
+.vscode/

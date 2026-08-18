@@ -1,0 +1,97 @@
+### FILE: lyria_bot/core/risk_engine.py ###
+import logging
+
+
+class RiskEngine:
+    def __init__(self, account_info, risk_percent, rr_ratio):
+        """Initializes the Risk Management Engine.
+
+        Args:
+            account_info (dict): Dictionary containing account details from MT5.
+            risk_percent (float): The percentage of account balance to risk per trade.
+            rr_ratio (float): The risk-to-reward ratio for setting TP.
+        """
+        self.balance = account_info.get('balance', 0)
+        self.currency = account_info.get('currency', 'USD')
+        self.risk_percent = risk_percent
+        self.rr_ratio = rr_ratio
+
+    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float):
+        """Calculates the appropriate position size (lot size) for a trade.
+
+        Args:
+            symbol (str): The trading symbol (e.g., 'EURUSD').
+            entry_price (float): The intended entry price.
+            sl_price (float): The intended stop-loss price.
+
+        Returns:
+            float: The calculated lot size, or 0.0 if calculation fails.
+        """
+        if entry_price == 0 or sl_price == 0:
+            logging.warning("Cannot calculate position size: Invalid entry or SL price.")
+            return 0.0
+
+        trade_type = "BUY" if entry_price < sl_price else "SELL"
+
+        # Determine if it's a buy or sell to correctly calculate SL pips
+        risk_amount = self.balance * (self.risk_percent / 100)
+
+        # Calculate SL distance in points
+        sl_pips = abs(entry_price - sl_price)
+
+        # This is a simplification. A robust calculation needs the tick size and tick value
+        # for the specific symbol, which can be fetched from MT5.
+        # For many pairs, 1 pip = 0.0001. For JPY pairs, 1 pip = 0.01.
+        point_value = 0.0001
+        if "JPY" in symbol.upper():
+            point_value = 0.01
+
+        # Calculate how many pips are in our SL distance
+        sl_distance_pips = sl_pips / point_value
+
+        # A more robust solution would query MT5 for symbol size and conversion rates.
+        # This assumes a standard account where 1 lot = 100,000 units and the
+        # quote currency is USD.
+        value_per_pip_per_lot = 10.0
+
+        if sl_distance_pips == 0:
+            logging.warning("Stop loss distance is zero. Cannot calculate position size.")
+            return 0.0
+
+        # Calculate lot size
+        lot_size = risk_amount / (sl_distance_pips * value_per_pip_per_lot)
+
+        # MT5 requires a specific lot increments (e.g., 0.01), we round down to be safe.
+        # This assumes a minimum lot of 0.01. This should be queried from the symbol info.
+        min_lot = 0.01
+        lot_step = 0.01
+        lot_size = max(min_lot, round(lot_size / lot_step) * lot_step)
+
+        logging.info(f"Risk Calculation for {symbol} (trade_type={trade_type}):")
+        logging.info(f"  Account Balance: {self.balance:.2f} {self.currency}")
+        logging.info(f"  Risk Amount: {risk_amount:.2f} {self.currency}")
+        logging.info(f"  SL Distance: {sl_distance_pips:.2f} pips")
+        logging.info(f"  Calculated Lot Size: {lot_size:.2f}")
+
+        return lot_size
+
+    def calculate_tp_price(self, entry_price, sl_price):
+        """Calculates the take-profit price based on the risk-reward ratio.
+
+        Args:
+            entry_price (float): The trade entry price.
+            sl_price (float): The trade stop-loss price.
+
+        Returns:
+            float: The calculated take-profit price.
+        """
+        sl_distance = abs(entry_price - sl_price)
+
+        if entry_price > sl_price:
+            # This is a buy trade
+            tp_price = entry_price + (sl_distance * self.rr_ratio)
+        else:
+            # This is a sell trade
+            tp_price = entry_price - (sl_distance * self.rr_ratio)
+
+        return tp_price

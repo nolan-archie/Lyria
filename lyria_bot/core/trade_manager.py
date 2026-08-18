@@ -1,0 +1,321 @@
+### FILE: lyria_bot/core/trade_manager.py ###
+import os
+import time
+import logging
+import configparser
+import threading
+
+import pandas as pd
+
+# Conditional import for MT5 (only available on Windows)
+try:
+    import MetaTrader5 as mt5
+    MT5_AVAILABLE = True
+except ImportError:
+    logging.warning("MetaTrader5 library not found. Running in mock mode.")
+    MT5_AVAILABLE = False
+
+from dotenv import load_dotenv
+
+from lyria_bot.core.risk_engine import RiskEngine
+from lyria_bot.core.trade_logger import TradeLogger
+from lyria_bot.ai import orchestrator as ai_orchestrator
+
+load_dotenv()
+
+# --- MT5 Credentials ---
+MT5_LOGIN = int(os.getenv("MT5_LOGIN", 0))
+MT5_PASSWORD = os.getenv("MT5_PASSWORD", "")
+MT5_SERVER = os.getenv("MT5_SERVER", "")
+MT5_PATH = os.getenv("MT5_PATH", "")
+
+
+class TradeManager:
+    def __init__(self, config_path='config.ini', telegram_sender=None):
+        """Initializes the TradeManager.
+
+        Args:
+            config_path (str): Path to the configuration file.
+            telegram_sender (function): A function to send messages via Telegram.
+        """
+        self.config = configparser.ConfigParser()
+        self.config.read(config_path)
+        self.trade_logger = TradeLogger()
+        self.telegram_sender = telegram_sender
+        self.is_connected = False
+
+        # Load trading parameters
+        self.symbols = self.config['trading']['symbols'].split(',')
+        self.risk_percent = self.config.getfloat('trading', 'risk_per_trade_percent')
+        self.rr_ratio = self.config.getfloat('trading', 'risk_reward_ratio')
+        self.timeframe_str = self.config['trading']['timeframe']
+        self.timeframe = getattr(mt5, f'TIMEFRAME_{self.timeframe_str}') if MT5_AVAILABLE else None
+        self.candles_to_fetch = self.config.getint('trading', 'candles_to_fetch')
+
+    def connect(self):
+        """Establishes connection to the MetaTrader 5 terminal."""
+        if not MT5_AVAILABLE:
+            logging.warning("MT5_PATH not available. Skipping connection.")
+            self.is_connected = False
+            return False
+
+        if not mt5.initialize(path=MT5_PATH if MT5_PATH else None):
+            logging.error(f"MT5 initialization failed. Error code: #{mt5.last_error()}")
+            self.is_connected = False
+            return False
+
+        if not mt5.login(MT5_LOGIN, password=MT5_PASSWORD, server=MT5_SERVER):
+            logging.error(f"MT5 login failed. Error code: {mt5.last_error()}")
+            self.is_connected = False
+            return False
+        else:
+            logging.info("Logged into MT5 account successfully.")
+            self.is_connected = True
+            return True
+
+    def disconnect(self):
+        """Shuts down the connection to MetaTrader 5."""
+        if not MT5_AVAILABLE and self.is_connected:
+            return
+        mt5.shutdown()
+        logging.info("MetaTrader 5 connection shut down.")
+        self.is_connected = False
+
+    def get_account_info(self):
+        """Retrieves account information."""
+        if not self.is_connected:
+            return {"error": "Not connected to MT5"}
+        info = mt5.account_info()
+        return info._asdict() if info else {}
+
+    def get_open_positions(self):
+        """Retrieves all open positions."""
+        if not self.is_connected:
+            return []
+        positions = mt5.positions_get()
+        return [p._asdict() for p in positions] if positions else []
+
+    def fetch_ohlc_data(self, symbol):
+        """Fetches historical OHLC data for a symbol."""
+        if not self.is_connected:
+            logging.error("Cannot fetch OHLC data, not connected to MT5.")
+            return None
+
+        rates = mt5.copy_rates_from_pos(symbol, self.timeframe, 0, self.candles_to_fetch)
+        if rates is None or len(rates) == 0:
+            logging.error(f"Failed to fetch OHLC data for {symbol}. Error: {mt5.last_error()}")
+            return None
+
+        df = pd.DataFrame(rates)
+        df['time'] = pd.to_datetime(df['time'], unit='s')
+        df.set_index('time', inplace=True)
+        return df
+
+    def run_trade_cycle(self):
+        """Executes a single trading cycle: fetch data, analyze, and
+        potentially trade.
+        """
+        for symbol in self.symbols:
+            logging.info(f"--- Analyzing {symbol} ---")
+            ohlc_df = self.fetch_ohlc_data(symbol)
+            if ohlc_df is None or ohlc_df.empty:
+                continue
+
+            open_positions = self.get_open_positions()
+            symbols_with_open_trades = {pos['symbol'] for pos in open_positions}
+
+            if symbol in symbols_with_open_trades:
+                logging.info(f"Skipping trade cycle for {symbol}, an open position already exists.")
+                continue
+
+            # 1. Fetch Data
+            # 2. AI Analysis
+            verdict, reasoning = ai_orchestrator.get_ai_analysis(ohlc_df, symbol)
+            logging.info(f"AI Verdict for {symbol}: {verdict}. Reason: {reasoning}")
+
+            # 3. Execute Trade if signal is clear
+            if verdict in ["BUY", "SELL"]:
+                self.execute_trade(symbol, verdict, reasoning)
+
+            # 4. Manage existing positions (e.g., trailing stops)
+            self.manage_open_positions()
+
+        logging.info("--- Trade cycle finished ---")
+
+    def execute_trade(self, symbol, verdict, reasoning):
+        """Validates and executes a trade order."""
+        if not self.is_connected:
+            logging.error("Not connected to MT5")
+            return
+
+        trade_type = mt5.ORDER_TYPE_BUY if verdict == "BUY" else mt5.ORDER_TYPE_SELL
+        price_info = mt5.symbol_info_tick(symbol)
+        if price_info is None:
+            return
+
+        # Define SL based on a recent swing low/high (simplified)
+        ohlc_df = self.fetch_ohlc_data(symbol)
+        if ohlc_df is None:
+            return
+
+        if verdict == "BUY":
+            sl_price = ohlc_df['low'].tail(10).min()
+            price = price_info.ask
+        else:  # SELL
+            sl_price = ohlc_df['high'].tail(10).max()
+            price = price_info.bid
+
+        account_info = self.get_account_info()
+        risk_engine = RiskEngine(account_info, self.risk_percent, self.rr_ratio)
+
+        # Calculate Lot Size and TP
+        lot_size = risk_engine.calculate_position_size(symbol, price, sl_price)
+        tp_price = risk_engine.calculate_tp_price(price, sl_price)
+
+        if lot_size <= 0:
+            logging.warning(f"Trade for {symbol} aborted: Invalid lot size.")
+            return
+
+        # Prepare the trade request
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": symbol,
+            "volume": lot_size,
+            "type": trade_type,
+            "price": price,
+            "sl": sl_price,
+            "tp": tp_price,
+            "deviation": 20,
+            "magic": 23400,
+            "comment": "LyriaBot Trade",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+
+        # Log the decision before sending the order
+        log_data = {**request, "verdict": verdict, "reasoning": reasoning}
+        self.trade_logger.log_trade_decision(log_data)
+
+        # Send the order to MT5
+        result = mt5.order_send(request)
+
+        # Log the execution result
+        self.trade_logger.log_execution_result(request, result)
+
+        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+            msg = (f"✅ TRADE EXECUTED\nSymbol: {symbol}\nType: {verdict}\nTicket: "
+                   f"{result.order}\nLot: {lot_size}\nSL: {sl_price:.5f}\nTP: {tp_price:.5f}")
+            if self.telegram_sender:
+                self.telegram_sender(msg)
+            logging.info(f"Trade executed successfully for {symbol}: ticket={result.order}")
+        else:
+            error_code = result.retcode if result else "N/A"
+            msg = (f"❌ TRADE EXECUTION FAILED\nSymbol: {symbol}\nCode: "
+                   f"{error_code}\nComment: {result.comment if result else 'N/A'}")
+            if self.telegram_sender:
+                self.telegram_sender(msg)
+            logging.error(f"Trade execution failed for {symbol}: {msg}")
+
+    def manage_open_positions(self):
+        """Manages open positions, for example, by applying a trailing stop.
+
+        This is a simplified example of a trailing stop.
+        """
+        positions = self.get_open_positions()
+        if not positions:
+            return
+
+        for pos in positions:
+            # Simple trailing stop logic:
+            # If a buy trade is in profit by its initial SL distance, move SL to
+            # breakeven.
+            sl_distance = abs(pos['price_open'] - pos['sl'])
+            if sl_distance == 0:
+                continue
+
+            if pos['type'] == mt5.ORDER_TYPE_BUY:  # Buy position
+                current_price = mt5.symbol_info_tick(pos['symbol']).bid
+                profit_price = current_price - pos['price_open']
+                profit_pips = current_price - pos['price_open']
+                if profit_pips > sl_distance and pos['sl'] < pos['price_open']:
+                    new_sl = pos['price_open']
+                    self.modify_position(pos['ticket'], new_sl, pos['tp'])
+                    logging.info(f"Trailing SL for BUY {pos['symbol']} (Ticket: {pos['ticket']}) to breakeven.")
+
+            elif pos['type'] == mt5.ORDER_TYPE_SELL:  # Sell position
+                current_price = mt5.symbol_info_tick(pos['symbol']).ask
+                profit_price = pos['price_open'] - current_price
+                profit_pips = pos['price_open'] - current_price
+                if profit_pips > sl_distance and pos['sl'] > pos['price_open']:
+                    new_sl = pos['price_open']
+                    self.modify_position(pos['ticket'], new_sl, pos['tp'])
+                    logging.info(f"Trailing SL for SELL {pos['symbol']} (Ticket: {pos['ticket']}) to breakeven.")
+
+    def modify_position(self, ticket, new_sl, new_tp):
+        """Modifies the SL/TP of an open position."""
+        request = {
+            "action": mt5.TRADE_ACTION_SLTP,
+            "position": ticket,
+            "sl": new_sl,
+            "tp": new_tp,
+        }
+        result = mt5.order_send(request)
+        if result.retcode != mt5.TRADE_RETCODE_DONE:
+            logging.error(f"Failed to modify position {ticket}: {result.comment}")
+        return result
+
+    def close_position(self, ticket):
+        """Closes a specific position by its ticket.
+
+        Args:
+            ticket (int): The ticket of the position to close.
+        """
+        pos = mt5.positions_get(ticket=ticket)
+        if not pos:
+            logging.warning(f"Could not close ticket {ticket}, position not found.")
+            return False
+        pos = pos[0]
+
+        trade_type = pos.type
+        symbol = pos.symbol
+        volume = pos.volume
+
+        price = mt5.symbol_info_tick(symbol).bid if trade_type == mt5.ORDER_TYPE_BUY else \
+            mt5.symbol_info_tick(symbol).ask
+
+        request = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "position": ticket,
+            "symbol": symbol,
+            "volume": volume,
+            "type": mt5.ORDER_TYPE_SELL if trade_type == mt5.ORDER_TYPE_BUY else mt5.ORDER_TYPE_BUY,
+            "price": price,
+            "deviation": 20,
+            "magic": 23400,
+            "comment": "LyriaBot Manual Close by LyriaBot",
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
+
+        result = mt5.order_send(request)
+        if result.retcode == mt5.TRADE_RETCODE_DONE:
+            logging.info(f"Successfully closed position {ticket}.")
+            # Here you might want to fetch the deal from history to get the PnL
+            # and update the trade log. This is a complex step and omitted for
+            # brevity.
+            self.trade_logger.update_trade_log(ticket, "CLOSED_MANUALLY")
+            return True
+        else:
+            logging.error(f"Failed to close position {ticket}: {result.comment}")
+            return False
+
+    def close_all_positions(self):
+        """Closes all open positions."""
+        positions = self.get_open_positions()
+        if not positions:
+            logging.info("No open positions to close.")
+            return
+
+        for pos in positions:
+            self.close_position(pos['ticket'])
+            time.sleep(0.2)  # small delay between closing orders

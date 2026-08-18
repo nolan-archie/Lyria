@@ -1,0 +1,20 @@
+### FILE: lyria_bot/docker-compose.yml ###
+version: '3.8'
+
+services:
+  lyriabot_core:
+    build: .
+    container_name: lyriabot_core
+    env_file:
+      - .env
+    volumes:
+      - ./:/app
+    command: python scheduler.py
+    restart: unless-stopped
+    # Note: This setup assumes the MetaTrader 5 terminal is running on the
+    # host machine or a location accessible by the container's network.
+    # For Windows/Mac hosts, you may need to configure Docker Desktop's
+    # network settings to allow the container to reach the host's
+    # localhost.
+    # Use 'host.docker.internal' as the server address in your MT5
+    # connection if the terminal is on the Docker host.
