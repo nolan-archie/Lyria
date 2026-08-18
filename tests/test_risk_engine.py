@@ -70,11 +70,8 @@ def test_calculate_tp_price_sell(mock_account_info):
     assert tp_price == pytest.approx(expected_tp)
 
 
-def test_zero_risk_returns_minimum_lot_floor(mock_account_info):
-    """Tests that zero risk_percent still returns the broker's minimum
-    lot size, since the engine always floors at min_lot rather than
-    returning zero (a genuine trade would require at least the min lot).
-    """
+def test_zero_risk_returns_no_trade(mock_account_info):
+    """Zero risk must never silently turn into a minimum-size live trade."""
     engine = RiskEngine(mock_account_info, risk_percent=0.0, rr_ratio=2.0)
     lot_size = engine.calculate_position_size("EURUSD", 1.1000, 1.0990)
-    assert lot_size == pytest.approx(0.01)
+    assert lot_size == pytest.approx(0.0)

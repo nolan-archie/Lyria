@@ -1,5 +1,18 @@
 ### FILE: lyria_bot/core/risk_engine.py ###
 import logging
+import math
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN
+
+
+@dataclass(frozen=True)
+class InstrumentSpec:
+    """Broker instrument metadata used for an accurate volume calculation."""
+    tick_size: float
+    tick_value: float
+    volume_min: float = 0.01
+    volume_max: float = 100.0
+    volume_step: float = 0.01
 
 
 class RiskEngine:
@@ -16,7 +29,7 @@ class RiskEngine:
         self.risk_percent = risk_percent
         self.rr_ratio = rr_ratio
 
-    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float):
+    def calculate_position_size(self, symbol: str, entry_price: float, sl_price: float, instrument: InstrumentSpec | None = None):
         """Calculates the appropriate position size (lot size) for a trade.
 
         Args:
@@ -27,7 +40,7 @@ class RiskEngine:
         Returns:
             float: The calculated lot size, or 0.0 if calculation fails.
         """
-        if entry_price == 0 or sl_price == 0:
+        if entry_price <= 0 or sl_price <= 0 or self.balance <= 0 or self.risk_percent <= 0:
             logging.warning("Cannot calculate position size: Invalid entry or SL price.")
             return 0.0
 
@@ -36,7 +49,23 @@ class RiskEngine:
         # Determine if it's a buy or sell to correctly calculate SL pips
         risk_amount = self.balance * (self.risk_percent / 100)
 
-        # Calculate SL distance in points
+        # Prefer broker-provided tick economics. It works for FX, metals,
+        # indices, and CFDs and avoids the old fixed $10/pip assumption.
+        if instrument:
+            if instrument.tick_size <= 0 or instrument.tick_value <= 0 or instrument.volume_step <= 0:
+                logging.warning("Invalid instrument specification for %s.", symbol)
+                return 0.0
+            price_distance = abs(Decimal(str(entry_price)) - Decimal(str(sl_price)))
+            ticks = price_distance / Decimal(str(instrument.tick_size))
+            raw_lots = Decimal(str(risk_amount)) / (ticks * Decimal(str(instrument.tick_value))) if ticks else Decimal("0")
+            # Decimal avoids flooring 1.0000000000000002 / 0.01 to 0.99.
+            step = Decimal(str(instrument.volume_step))
+            raw = raw_lots
+            rounded = (raw / step).to_integral_value(rounding=ROUND_DOWN) * step
+            rounded_float = float(min(Decimal(str(instrument.volume_max)), rounded))
+            return rounded_float if rounded_float >= instrument.volume_min else 0.0
+
+        # Legacy fallback for callers without broker metadata.
         sl_pips = abs(entry_price - sl_price)
 
         # This is a simplification. A robust calculation needs the tick size and tick value
@@ -65,7 +94,9 @@ class RiskEngine:
         # This assumes a minimum lot of 0.01. This should be queried from the symbol info.
         min_lot = 0.01
         lot_step = 0.01
-        lot_size = max(min_lot, round(lot_size / lot_step) * lot_step)
+        lot_size = math.floor(lot_size / lot_step) * lot_step
+        if lot_size < min_lot:
+            return 0.0
 
         logging.info(f"Risk Calculation for {symbol} (trade_type={trade_type}):")
         logging.info(f"  Account Balance: {self.balance:.2f} {self.currency}")

@@ -19,6 +19,8 @@ from dotenv import load_dotenv
 
 from lyria_bot.core.risk_engine import RiskEngine
 from lyria_bot.core.trade_logger import TradeLogger
+from lyria_bot.core.audit_store import AuditStore
+from lyria_bot.core.safety import RiskLimits, TradeGuard
 from lyria_bot.ai import orchestrator as ai_orchestrator
 
 load_dotenv()
@@ -41,6 +43,7 @@ class TradeManager:
         self.config = configparser.ConfigParser()
         self.config.read(config_path)
         self.trade_logger = TradeLogger()
+        self.audit_store = AuditStore()
         self.telegram_sender = telegram_sender
         self.is_connected = False
 
@@ -51,6 +54,16 @@ class TradeManager:
         self.timeframe_str = self.config['trading']['timeframe']
         self.timeframe = getattr(mt5, f'TIMEFRAME_{self.timeframe_str}') if MT5_AVAILABLE else None
         self.candles_to_fetch = self.config.getint('trading', 'candles_to_fetch')
+        limits = RiskLimits(
+            max_open_positions=self.config.getint('risk', 'max_open_positions', fallback=3),
+            max_positions_per_symbol=self.config.getint('risk', 'max_positions_per_symbol', fallback=1),
+            max_daily_loss_pct=self.config.getfloat('risk', 'max_daily_loss_pct', fallback=3.0),
+            max_spread_points=self.config.getfloat('risk', 'max_spread_points', fallback=30.0),
+            min_confidence=self.config.getfloat('risk', 'min_confidence', fallback=0.65),
+            cooldown_minutes=self.config.getint('risk', 'cooldown_minutes', fallback=15),
+            kill_switch=self.config.getboolean('risk', 'kill_switch', fallback=False),
+        )
+        self.trade_guard = TradeGuard(limits)
 
     def connect(self):
         """Establishes connection to the MetaTrader 5 terminal."""
@@ -131,6 +144,7 @@ class TradeManager:
             # 1. Fetch Data
             # 2. AI Analysis
             verdict, reasoning = ai_orchestrator.get_ai_analysis(ohlc_df, symbol)
+            self.audit_store.record('analysis_completed', {'symbol': symbol, 'verdict': verdict, 'reasoning': reasoning})
             logging.info(f"AI Verdict for {symbol}: {verdict}. Reason: {reasoning}")
 
             # 3. Execute Trade if signal is clear
@@ -153,6 +167,23 @@ class TradeManager:
         if price_info is None:
             return
 
+        account_info = self.get_account_info()
+        open_positions = self.get_open_positions()
+        symbol_info = mt5.symbol_info(symbol)
+        point = getattr(symbol_info, 'point', 0) or 1
+        spread_points = abs(price_info.ask - price_info.bid) / point
+        # The legacy public API returns no confidence, so a deterministic
+        # signal enters through the guard at the configured baseline.
+        guard = self.trade_guard.evaluate(
+            symbol=symbol, confidence=0.70, open_positions=open_positions,
+            daily_pnl=float(account_info.get('profit', 0)), balance=float(account_info.get('balance', 0)),
+            spread_points=spread_points,
+        )
+        if not guard.allowed:
+            logging.warning("Trade blocked for %s: %s", symbol, '; '.join(guard.reasons))
+            self.audit_store.record('trade_blocked', {'symbol': symbol, 'verdict': verdict, 'reasons': guard.reasons})
+            return
+
         # Define SL based on a recent swing low/high (simplified)
         ohlc_df = self.fetch_ohlc_data(symbol)
         if ohlc_df is None:
@@ -165,7 +196,6 @@ class TradeManager:
             sl_price = ohlc_df['high'].tail(10).max()
             price = price_info.bid
 
-        account_info = self.get_account_info()
         risk_engine = RiskEngine(account_info, self.risk_percent, self.rr_ratio)
 
         # Calculate Lot Size and TP
@@ -195,6 +225,7 @@ class TradeManager:
         # Log the decision before sending the order
         log_data = {**request, "verdict": verdict, "reasoning": reasoning}
         self.trade_logger.log_trade_decision(log_data)
+        self.audit_store.record('order_submitted', {key: value for key, value in log_data.items() if key != 'reasoning'})
 
         # Send the order to MT5
         result = mt5.order_send(request)
@@ -203,6 +234,8 @@ class TradeManager:
         self.trade_logger.log_execution_result(request, result)
 
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
+            self.trade_guard.record_trade(symbol)
+            self.audit_store.record('order_opened', {'symbol': symbol, 'ticket': result.order, 'volume': lot_size})
             msg = (f"✅ TRADE EXECUTED\nSymbol: {symbol}\nType: {verdict}\nTicket: "
                    f"{result.order}\nLot: {lot_size}\nSL: {sl_price:.5f}\nTP: {tp_price:.5f}")
             if self.telegram_sender:

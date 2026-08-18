@@ -1,156 +1,90 @@
-### FILE: lyria_bot/ai/orchestrator.py ###
-import os
-import time
+"""Evidence-first AI orchestration with deterministic fallback and vision support."""
+from __future__ import annotations
+
 import logging
+from dataclasses import dataclass
+from typing import Any
 
-import requests
-
-from dotenv import load_dotenv
+import pandas as pd
 
 from lyria_bot.ai.models import market_structure as market_structure_analysis
-from lyria_bot.ai.models import tech_reasoning as tech_analysis
 from lyria_bot.ai.models import news_sentiment as news_sentiment_analysis
+from lyria_bot.ai.models import tech_reasoning as tech_analysis
 from lyria_bot.ai.models import verdict as verdict_generator
-
-load_dotenv()
-
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-API_BASE_URL = "https://openrouter.ai/api/v1"
-
-# A list of models to try in case of failure.
-# See https://openrouter.ai/docs#models for available models
-LLM_MODELS = [
-    "openai/gpt-4o",
-    "mistralai/mistral-large",
-    "google/gemini-pro-1.5",
-    "anthropic/claude-3-haiku"
-]
+from lyria_bot.ai.providers import AIClient, AIMessage, AIProviderError, parse_json_object
+from lyria_bot.core.market_features import feature_snapshot, validate_ohlc
 
 
-def call_openrouter_api(prompt, model_index=0, retries=3, backoff_factor=2):
-    """Calls the OpenRouter API with exponential backoff for retries.
+VALID_VERDICTS = frozenset({"BUY", "SELL", "HOLD"})
 
-    Cycles through a list of models if the primary one fails.
 
-    Args:
-        prompt (str): The prompt to send to the LLM.
-        model_index (int): Index of the model to use from LLM_MODELS.
-        retries (int): Number of retries between multiple retries.
-        backoff_factor (float): Number of retries between multiple retries.
+@dataclass(frozen=True)
+class AnalysisResult:
+    verdict: str
+    confidence: float
+    reasoning: str
+    evidence: dict[str, Any]
+    provider: str | None = None
 
-    Returns:
-        str: The content of the successful API response, or an error message.
-    """
-    if model_index >= len(LLM_MODELS):
-        logging.error("All LLM models failed.")
-        return "Error: All LLM models failed after multiple retries."
 
-    model_to_use = LLM_MODELS[model_index]
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json"
+def call_openrouter_api(prompt: str, model_index: int = 0, retries: int = 3, backoff_factor: float = 2) -> str:
+    """Legacy compatibility wrapper; provider now comes from environment."""
+    del model_index, retries, backoff_factor
+    try:
+        return AIClient().complete([AIMessage("user", prompt)]).text
+    except AIProviderError as exc:
+        logging.warning("LLM unavailable: %s", exc)
+        return f"Error: {exc}"
+
+
+def _rule_confidence(verdict: str, evidence: dict[str, Any]) -> float:
+    technical = evidence["technical"]
+    strength = abs(float(technical.get("trend", {}).get("strength", 0)))
+    patterns = len(technical.get("patterns", []))
+    structures = len(evidence["market_structure"].get("fair_value_gaps", [])) + len(evidence["market_structure"].get("order_blocks", []))
+    base = 0.50 + min(0.20, strength * 0.10) + min(0.15, patterns * 0.05) + min(0.15, structures * 0.025)
+    return round(base if verdict != "HOLD" else min(base, 0.55), 2)
+
+
+def analyze(ohlc_df: pd.DataFrame, symbol: str, *, chart_urls: tuple[str, ...] = (), client: AIClient | None = None) -> AnalysisResult:
+    """Return a validated decision. LLMs may refine, never bypass, safeguards."""
+    clean = validate_ohlc(ohlc_df)
+    evidence = {
+        "symbol": symbol,
+        "features": feature_snapshot(clean),
+        "market_structure": market_structure_analysis.get_market_structure_analysis(clean, symbol),
+        "technical": tech_analysis.get_technical_analysis(clean, symbol),
+        "news": news_sentiment_analysis.get_news_sentiment(symbol),
     }
-    data = {
-        "model": model_to_use,
-        "messages": [{"role": "user", "content": prompt}]
-    }
+    rule_verdict, rule_reasoning = verdict_generator.generate_verdict(evidence["market_structure"], evidence["technical"], evidence["news"])
+    confidence = _rule_confidence(rule_verdict, evidence)
+    reasoning = "; ".join(rule_reasoning) or "No high-quality deterministic confluence."
+    if rule_verdict == "HOLD":
+        return AnalysisResult("HOLD", confidence, reasoning, evidence)
 
-    attempt = 0
-    while attempt < retries:
-        try:
-            logging.info(f"Attempting to call OpenRouter with model: {model_to_use}, retries={retries}")
-            response = requests.post(f"{API_BASE_URL}/chat/completions", headers=headers, json=data, timeout=30)
-            response.raise_for_status()  # Raises HTTPError for bad responses (4xx or 5xx)
-
-            content = response.json()['choices'][0]['message']['content']
-            logging.info(f"Successfully received response from {model_to_use}.")
-            return content
-
-        except requests.exceptions.HTTPError as e:
-            # For client errors (4xx), don't retry with the same model, switch to the next one.
-            if 400 <= e.response.status_code < 500:
-                return call_openrouter_api(prompt, model_index + 1, retries, backoff_factor)
-            # For server errors (5xx), retry with backoff.
-            logging.warning(f"Server error. Retrying in {{sleep_time}} seconds...")
-            return call_openrouter_api(prompt, model_index + 1, retries, backoff_factor)
-
-        except requests.exceptions.RequestException as e:
-            logging.error(f"Request exception for {model_to_use}: {e}")
-            attempt += 1
-            sleep_time = backoff_factor * (2 ** attempt)
-            logging.warning(f"Retrying in {sleep_time} seconds...")
-            time.sleep(sleep_time)
-
-    # If all retries for the current model fail, cycle to the next model
-    return call_openrouter_api(prompt, model_index + 1, retries, backoff_factor)
-
-
-def get_ai_analysis(ohlc_df, symbol):
-    """Orchestrates the entire AI analysis pipeline.
-
-    Runs individual analysis models, generates a preliminary rule-based
-    verdict, and provides a concise trade recommendation.
-
-    Args:
-        ohlc_df (pd.DataFrame): The trading symbol.
-        symbol (str): The trading symbol.
-
-    Returns:
-        tuple: (verdict, final_reasoning)
-    """
-    # 1. Run individual analysis models
-    market_structure_data = market_structure_analysis.get_market_structure_analysis(ohlc_df, symbol)
-    tech_analysis_data = tech_analysis.get_technical_analysis(ohlc_df, symbol)
-    news_sentiment_data = news_sentiment_analysis.get_news_sentiment(symbol)
-
-    # 2. Generate a preliminary rule-based verdict and reasoning based on
-    # weighted scores from the technical models
-    preliminary_verdict, rule_based_reasoning = verdict_generator.generate_verdict(
-        market_structure_data,
-        tech_analysis_data,
-        news_sentiment_data
+    prompt = (
+        "You are a trading-analysis reviewer. Return JSON only with verdict (BUY, SELL, or HOLD), "
+        "confidence (0 to 1), and reasoning (under 80 words). Do not invent market data. "
+        "The deterministic system proposes a trade; reject it if evidence is contradictory.\n"
+        f"Deterministic verdict: {rule_verdict}; confidence: {confidence}.\nEvidence: {evidence}"
     )
+    try:
+        response = (client or AIClient()).complete([AIMessage("user", prompt, chart_urls)], json_mode=True)
+        output = parse_json_object(response.text)
+        verdict = str(output.get("verdict", "HOLD")).upper()
+        model_confidence = float(output.get("confidence", 0))
+        if verdict not in VALID_VERDICTS or not 0 <= model_confidence <= 1:
+            raise ValueError("Invalid verdict schema")
+        # A model may veto an entry, but cannot flip direction without a human-reviewed strategy.
+        final_verdict = rule_verdict if verdict == rule_verdict else "HOLD"
+        final_confidence = min(confidence, model_confidence) if final_verdict != "HOLD" else min(confidence, 0.55)
+        return AnalysisResult(final_verdict, round(final_confidence, 2), str(output.get("reasoning", reasoning))[:1000], evidence, response.provider)
+    except (AIProviderError, ValueError, TypeError) as exc:
+        logging.info("Using deterministic analysis for %s: %s", symbol, exc)
+        return AnalysisResult(rule_verdict, confidence, reasoning, evidence)
 
-    if preliminary_verdict == "HOLD":
-        logging.info("Rule-based verdict is HOLD. Skipping LLM analysis.")
-        return "HOLD", rule_based_reasoning
 
-    # 3. Construct a detailed prompt and provide a concise trade recommendation.
-    # Analyze the following Forex data and provide a concise trade recommendation
-    # explaining it. Synthesizing the provided data into a final decision.
-    # Your role is to act as a senior trading analyst who confirms or
-    # challenges the preliminary verdict.
-
-    prompt = f"""
-**Rule-Based Preliminary Verdict:** {preliminary_verdict}
-**Reasoning from Rules:** {rule_based_reasoning}
-
-**Detailed Data Points:**
-- **Market Structure:** {market_structure_data}
-- **Technical Analysis:** {tech_analysis_data}
-- **News Sentiment:** {news_sentiment_data}
-
-**Task:**
-Based on all the information above, confirm or challenge the preliminary verdict.
-Proceed with a single, concise paragraph explaining your final reasoning.
-Do not just repeat the input. Synthesize it.
-Start your response with your final verdict: BUY, SELL, or HOLD. For example: "BUY. The
-confluence of a bullish order block and a positive news catalyst suggests..."
-"""
-
-    # 4. Call the LLM for a final, synthesized reasoning
-    llm_response = call_openrouter_api(prompt)
-    logging.info(f"LLM Response: {llm_response[:10]}")
-
-    # Basic parsing of the LLM response
-    # This step is commented out to allow the system to run without an API key by default.
-    # To enable the LLM, uncomment the following lines.
-    final_verdict = preliminary_verdict
-    # if "BUY" in llm_response.upper()[:10]:
-    #     final_verdict = "BUY"
-    # elif "SELL" in llm_response.upper()[:10]:
-    #     final_verdict = "SELL"
-
-    final_reasoning = llm_response if not llm_response.startswith("Error") else rule_based_reasoning
-
-    return final_verdict, final_reasoning
+def get_ai_analysis(ohlc_df: pd.DataFrame, symbol: str) -> tuple[str, str]:
+    """Compatibility API consumed by the existing trade manager."""
+    result = analyze(ohlc_df, symbol)
+    return result.verdict, result.reasoning
